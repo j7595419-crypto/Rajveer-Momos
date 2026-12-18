@@ -1,0 +1,52 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Poppins", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: "DM Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  body {
+    font-family: var(--font-sans);
+    background-color: #FAF9F6;
+    color: #141416;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+@keyframes steamRise {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.95);
+  }
+  40% {
+    opacity: 0.45;
+  }
+  100% {
+    opacity: 0;
+    transform: translateY(-28px) scale(1.12);
+  }
+}
+
+.animate-steam-slow {
+  animation: steamRise 4.2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-steam-delayed {
+  animation: steamRise 4.8s cubic-bezier(0.16, 1, 0.3, 1) 1.6s infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-steam-slow,
+  .animate-steam-delayed {
+    animation: none;
+    opacity: 0;
+  }
+  html {
+    scroll-behavior: auto;
+  }
+}

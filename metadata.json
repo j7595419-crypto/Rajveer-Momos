@@ -1,0 +1,6 @@
+{
+  "name": "Rajveer Momos",
+  "description": "Rajveer Momos at Dhanbad City Centre, Dhanbad, Jharkhand — Freshly prepared Veg, Non-Veg, Steamed, Fried, Tandoori, Paneer, and Special Momos. Taste Bhi... Quality Bhi!",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
