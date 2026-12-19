@@ -51,6 +51,46 @@ export const ROUTES: Record<PageRoute, RouteMeta> = {
   },
 };
 
+export type AdminSubRoute =
+  | 'login'
+  | 'reset-password'
+  | 'dashboard'
+  | 'home'
+  | 'about'
+  | 'menu'
+  | 'gallery'
+  | 'contact'
+  | 'offers'
+  | 'enquiries'
+  | 'settings'
+  | 'seo'
+  | 'profile';
+
+export function isAdminPath(pathname: string): boolean {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  return clean === '/admin' || clean.startsWith('/admin/');
+}
+
+export function getAdminSubroute(pathname: string): AdminSubRoute | null {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/admin') return null;
+  if (clean === '/admin/login') return 'login';
+  if (clean === '/admin/reset-password') return 'reset-password';
+  if (clean === '/admin/dashboard') return 'dashboard';
+  if (clean === '/admin/home') return 'home';
+  if (clean === '/admin/about') return 'about';
+  if (clean === '/admin/menu') return 'menu';
+  if (clean === '/admin/gallery') return 'gallery';
+  if (clean === '/admin/contact') return 'contact';
+  if (clean === '/admin/offers') return 'offers';
+  if (clean === '/admin/enquiries') return 'enquiries';
+  if (clean === '/admin/settings') return 'settings';
+  if (clean === '/admin/seo') return 'seo';
+  if (clean === '/admin/profile') return 'profile';
+  if (clean.startsWith('/admin/')) return 'dashboard';
+  return null;
+}
+
 export function normalizeRoute(pathname: string): PageRoute {
   const clean = pathname.replace(/\/+$/, '') || '/';
   if (clean === '/' || clean === '/home') return '/';
@@ -58,6 +98,6 @@ export function normalizeRoute(pathname: string): PageRoute {
   if (clean === '/menu' || clean === '/our-menu') return '/menu';
   if (clean === '/gallery') return '/gallery';
   if (clean === '/contact' || clean === '/contact-us') return '/contact';
-  if (clean === '/admin') return '/admin';
+  if (isAdminPath(clean)) return '/admin';
   return '/';
 }

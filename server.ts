@@ -31,17 +31,17 @@ import {
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 
-const OWNER_ADMIN_EMAIL = (process.env.OWNER_ADMIN_EMAIL || 'j7595419@gmail.com')
-  .trim()
-  .toLowerCase();
+const ADMIN_ENV_EMAIL = (process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+const ADMIN_ENV_PASSWORD = process.env.ADMIN_PASSWORD || '';
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 const LEGACY_STORE_FILE = path.resolve(DATA_DIR, 'store.json');
 const PUBLISHED_FILE = path.resolve(DATA_DIR, 'cms-published.json');
 const DRAFT_FILE = path.resolve(DATA_DIR, 'cms-draft.json');
 const ENQUIRIES_FILE = path.resolve(DATA_DIR, 'enquiries.json');
-const OTP_FILE = path.resolve(DATA_DIR, 'admin-otp.json');
 const USERS_FILE = path.resolve(DATA_DIR, 'admin-users.json');
+const RESET_TOKENS_FILE = path.resolve(DATA_DIR, 'admin-reset-tokens.json');
+const REVOKED_TOKENS_FILE = path.resolve(DATA_DIR, 'admin-revoked-tokens.json');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -52,38 +52,44 @@ const SESSION_SIGNING_KEY =
     ? process.env.SESSION_SECRET.trim()
     : crypto.randomBytes(32).toString('hex');
 
+const SESSION_COOKIE_NAME = 'rmc_admin_session';
 const TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
-const OTP_TTL_MS = 10 * 60 * 1000;
+const REMEMBER_ME_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
 
 const loginFailures = new Map<string, number[]>();
-const otpRequests = new Map<string, number[]>();
+const resetRequests = new Map<string, number[]>();
 const enquirySubmissions = new Map<string, number[]>();
 const RATE_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILURES_PER_WINDOW = 10;
-const MAX_OTP_REQUESTS_PER_WINDOW = 5;
+const MAX_RESET_REQUESTS_PER_WINDOW = 5;
 const MAX_ENQUIRIES_PER_WINDOW = 12;
 
 type AdminRole = 'super_admin' | 'editor';
+type AuthMode = 'env' | 'claimed' | 'unclaimed';
 
 interface AdminUserRecord {
   id: string;
   username: string;
   email: string;
   role: AdminRole;
+  salt: string;
+  hash: string;
+  passwordChangedAt: number;
   createdAt: string;
 }
 
-interface OtpChallengeRecord {
-  challengeId: string;
+interface PasswordResetTokenRecord {
+  tokenHash: string;
   userId: string;
-  username: string;
   email: string;
-  role: AdminRole;
-  salt: string;
-  hash: string;
   expiresAt: number;
-  attempts: number;
   createdAt: string;
+}
+
+interface RevokedTokenRecord {
+  jti: string;
+  exp: number;
 }
 
 interface TokenSession {
@@ -91,12 +97,18 @@ interface TokenSession {
   username: string;
   email: string;
   role: AdminRole;
+  iat: number;
   exp: number;
   jti: string;
 }
 
 interface AuthenticatedRequest extends Request {
   adminUser?: TokenSession;
+  authSource?: 'bearer' | 'cookie';
+}
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
 }
 
 function maskEmail(email: string): string {
@@ -108,34 +120,36 @@ function maskEmail(email: string): string {
 
 function isEmailDeliveryConfigured(): boolean {
   const smtpPass = (process.env.SMTP_PASS || '').trim();
-  const smtpUser = (process.env.SMTP_USER || OWNER_ADMIN_EMAIL).trim();
+  const smtpUser = (process.env.SMTP_USER || '').trim();
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
   return Boolean((smtpUser && smtpPass) || resendKey);
-}
-
-function generateAutoPassword(): string {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  const bytes = crypto.randomBytes(8);
-  let raw = '';
-  for (let i = 0; i < 8; i++) {
-    raw += alphabet[bytes[i] % alphabet.length];
-  }
-  return `${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
-}
-
-function normalizeOtpInput(val: string): string {
-  return val.replace(/[-\s]/g, '').trim().toUpperCase();
 }
 
 function hashPasswordScrypt(password: string, salt: string): string {
   return crypto.scryptSync(password, salt, 64).toString('hex');
 }
 
+function hashResetToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+
 function verifyPasswordAgainstHash(password: string, salt: string, hash: string): boolean {
-  const derived = Buffer.from(hashPasswordScrypt(password, salt), 'hex');
-  const stored = Buffer.from(hash, 'hex');
-  if (derived.length !== stored.length) return false;
-  return crypto.timingSafeEqual(derived, stored);
+  try {
+    const derived = Buffer.from(hashPasswordScrypt(password, salt), 'hex');
+    const stored = Buffer.from(hash, 'hex');
+    if (derived.length !== stored.length) return false;
+    return crypto.timingSafeEqual(derived, stored);
+  } catch {
+    return false;
+  }
+}
+
+function verifyEnvPassword(password: string): boolean {
+  const a = Buffer.from(password, 'utf8');
+  const b = Buffer.from(ADMIN_ENV_PASSWORD, 'utf8');
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 function atomicWriteJson(filePath: string, data: unknown): void {
@@ -145,87 +159,139 @@ function atomicWriteJson(filePath: string, data: unknown): void {
 }
 
 function readAdminUsers(): AdminUserRecord[] {
-  const ownerDefault: AdminUserRecord = {
-    id: 'owner-primary',
-    username: 'owner',
-    email: OWNER_ADMIN_EMAIL,
-    role: 'super_admin',
-    createdAt: new Date().toISOString(),
-  };
-
-  if (fs.existsSync(USERS_FILE)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
-      if (Array.isArray(parsed)) {
-        const cleaned = parsed
-          .filter(
-            (u): u is AdminUserRecord =>
-              Boolean(u && typeof u === 'object' && typeof u.username === 'string')
+  if (!fs.existsSync(USERS_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(USERS_FILE, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (u): u is AdminUserRecord =>
+          Boolean(
+            u &&
+              typeof u === 'object' &&
+              typeof u.id === 'string' &&
+              typeof u.email === 'string' &&
+              typeof u.salt === 'string' &&
+              typeof u.hash === 'string' &&
+              u.salt.length >= 16 &&
+              u.hash.length >= 64
           )
-          .map((u) => ({
-            id: String(u.id || `user-${crypto.randomUUID()}`),
-            username: String(u.username).toLowerCase(),
-            email: OWNER_ADMIN_EMAIL,
-            role: (u.role === 'super_admin' ? 'super_admin' : 'editor') as AdminRole,
-            createdAt: String(u.createdAt || new Date().toISOString()),
-          }));
-        if (cleaned.length > 0) return cleaned;
-      }
-    } catch {
-      return [ownerDefault];
-    }
+      )
+      .map((u) => ({
+        id: u.id,
+        username: typeof u.username === 'string' && u.username.trim() ? u.username.trim() : u.email.split('@')[0],
+        email: u.email.trim().toLowerCase(),
+        role: (u.role === 'super_admin' ? 'super_admin' : 'editor') as AdminRole,
+        salt: u.salt,
+        hash: u.hash,
+        passwordChangedAt: typeof u.passwordChangedAt === 'number' ? u.passwordChangedAt : 0,
+        createdAt: typeof u.createdAt === 'string' ? u.createdAt : new Date().toISOString(),
+      }));
+  } catch {
+    return [];
   }
-  return [ownerDefault];
 }
 
-function readOtpChallenges(): OtpChallengeRecord[] {
-  if (!fs.existsSync(OTP_FILE)) return [];
+function getAuthMode(): AuthMode {
+  if (ADMIN_ENV_PASSWORD.length > 0) return 'env';
+  return readAdminUsers().length > 0 ? 'claimed' : 'unclaimed';
+}
+
+function readResetTokens(): PasswordResetTokenRecord[] {
+  if (!fs.existsSync(RESET_TOKENS_FILE)) return [];
   try {
-    const parsed = JSON.parse(fs.readFileSync(OTP_FILE, 'utf8'));
+    const parsed = JSON.parse(fs.readFileSync(RESET_TOKENS_FILE, 'utf8'));
     if (!Array.isArray(parsed)) return [];
     const now = Date.now();
     return parsed.filter(
-      (c): c is OtpChallengeRecord =>
-        Boolean(c && typeof c === 'object' && typeof c.expiresAt === 'number' && c.expiresAt > now)
+      (t): t is PasswordResetTokenRecord =>
+        Boolean(
+          t &&
+            typeof t === 'object' &&
+            typeof t.tokenHash === 'string' &&
+            typeof t.userId === 'string' &&
+            typeof t.expiresAt === 'number' &&
+            t.expiresAt > now
+        )
     );
   } catch {
     return [];
   }
 }
 
-async function sendOwnerCredentialEmail(params: {
-  subject: string;
-  requestedIdentifier: string;
-  autoPassword: string;
-  reason: 'login' | 'new_user';
+function readRevokedTokens(): RevokedTokenRecord[] {
+  if (!fs.existsSync(REVOKED_TOKENS_FILE)) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(REVOKED_TOKENS_FILE, 'utf8'));
+    if (!Array.isArray(parsed)) return [];
+    const now = Date.now();
+    return parsed.filter(
+      (r): r is RevokedTokenRecord =>
+        Boolean(r && typeof r === 'object' && typeof r.jti === 'string' && typeof r.exp === 'number' && r.exp > now)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function isTokenRevoked(jti: string): boolean {
+  if (!jti) return false;
+  return readRevokedTokens().some((r) => r.jti === jti);
+}
+
+function revokeToken(jti: string, exp: number): void {
+  if (!jti) return;
+  const active = readRevokedTokens().filter((r) => r.jti !== jti);
+  active.push({ jti, exp });
+  atomicWriteJson(REVOKED_TOKENS_FILE, active.slice(-500));
+}
+
+function getPublicBaseUrl(req: Request): string {
+  const configured = (process.env.APP_URL || '').trim();
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured.replace(/\/+$/, '');
+  }
+  const rawHost = (req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000').toString().split(',')[0].trim();
+  const safeHost = /^[a-zA-Z0-9.:-]+$/.test(rawHost) ? rawHost : 'localhost:3000';
+  const rawProto = (req.headers['x-forwarded-proto'] || req.protocol || 'http').toString().split(',')[0].trim();
+  const safeProto = rawProto === 'https' ? 'https' : 'http';
+  return `${safeProto}://${safeHost}`;
+}
+
+async function sendPasswordResetEmail(params: {
+  toEmail: string;
+  username: string;
+  resetUrl: string;
   clientIp: string;
 }): Promise<void> {
   const smtpPass = (process.env.SMTP_PASS || '').trim();
-  const smtpUser = (process.env.SMTP_USER || OWNER_ADMIN_EMAIL).trim();
+  const smtpUser = (process.env.SMTP_USER || '').trim();
   const smtpHost = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
   const smtpPort = Number(process.env.SMTP_PORT) || 465;
   const resendKey = (process.env.RESEND_API_KEY || '').trim();
   const fromAddress =
     (process.env.EMAIL_FROM || '').trim() ||
-    (smtpPass ? `"Rajbir Momos Center Admin" <${smtpUser}>` : 'Rajbir Momos Center <onboarding@resend.dev>');
+    (smtpPass && smtpUser
+      ? `"Rajbir Momos Center Admin" <${smtpUser}>`
+      : 'Rajbir Momos Center <onboarding@resend.dev>');
 
-  const heading =
-    params.reason === 'new_user'
-      ? 'New Admin User ID Created — Auto-Generated Access Password'
-      : 'Admin Panel Auto-Generated Login Password';
+  const safeUsername = params.username.replace(/[<>&"]/g, '');
+  const safeUrl = params.resetUrl.replace(/[<>"']/g, '');
 
   const textBody = [
-    `Rajbir Momos Center — Security Alert`,
-    ``,
-    `${heading}`,
-    `Requested User ID / Email: ${params.requestedIdentifier}`,
-    `One-Time Auto-Generated Password: ${params.autoPassword}`,
-    ``,
-    `Valid for: 10 minutes (single-use only).`,
+    'Rajbir Momos Center — Admin Password Reset',
+    '',
+    `Hello ${params.username},`,
+    '',
+    'We received a request to reset your Admin Panel password.',
+    'Click the secure link below to create a new password (valid for 15 minutes):',
+    '',
+    params.resetUrl,
+    '',
     `Request IP: ${params.clientIp}`,
     `Time: ${new Date().toISOString()}`,
-    ``,
-    `If you did not request Admin Panel access, ignore this email — nobody can enter without this password.`,
+    '',
+    'If you did not request a password reset, you can safely ignore this email.',
   ].join('\n');
 
   const htmlBody = `
@@ -234,20 +300,20 @@ async function sendOwnerCredentialEmail(params: {
         <strong style="font-size: 16px;">Rajbir Momos Center · Admin Security</strong>
       </div>
       <div style="padding: 24px; color: #141416; line-height: 1.6;">
-        <h2 style="margin: 0 0 12px; font-size: 18px;">${heading}</h2>
-        <p style="margin: 0 0 16px; font-size: 14px; color: #52525b;">
-          Requested User ID: <strong>${params.requestedIdentifier.replace(/[<>&]/g, '')}</strong>
+        <h2 style="margin: 0 0 12px; font-size: 18px;">Reset Your Admin Password</h2>
+        <p style="margin: 0 0 14px; font-size: 14px; color: #3f3f46;">
+          Hello <strong>${safeUsername}</strong>, click the button below to choose a new password for your Rajbir Momos Center Admin Dashboard.
         </p>
-        <div style="background: #FAF9F6; border: 2px dashed #DC2626; border-radius: 10px; padding: 16px; text-align: center; margin-bottom: 16px;">
-          <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #71717a; margin-bottom: 6px;">
-            Auto-Generated One-Time Password
-          </div>
-          <div style="font-family: monospace; font-size: 26px; font-weight: bold; letter-spacing: 3px; color: #DC2626;">
-            ${params.autoPassword}
-          </div>
+        <div style="text-align: center; margin: 22px 0;">
+          <a href="${safeUrl}" style="display: inline-block; background: #DC2626; color: #ffffff; text-decoration: none; font-weight: bold; font-size: 14px; padding: 12px 26px; border-radius: 10px;">
+            Reset Admin Password
+          </a>
         </div>
+        <p style="margin: 0 0 8px; font-size: 12px; color: #71717a;">
+          This secure link expires in <strong>15 minutes</strong> and can be used only once.
+        </p>
         <p style="margin: 0; font-size: 12px; color: #71717a;">
-          Expires in 10 minutes and works only once. Every login generates a new password sent exclusively to ${OWNER_ADMIN_EMAIL}.
+          If you did not request this reset, please ignore this email. Your existing password remains safe.
         </p>
       </div>
     </div>
@@ -265,8 +331,8 @@ async function sendOwnerCredentialEmail(params: {
     });
     await transporter.sendMail({
       from: fromAddress,
-      to: OWNER_ADMIN_EMAIL,
-      subject: params.subject,
+      to: params.toEmail,
+      subject: 'Reset Your Rajbir Momos Center Admin Password',
       text: textBody,
       html: htmlBody,
     });
@@ -282,8 +348,8 @@ async function sendOwnerCredentialEmail(params: {
       },
       body: JSON.stringify({
         from: fromAddress,
-        to: [OWNER_ADMIN_EMAIL],
-        subject: params.subject,
+        to: [params.toEmail],
+        subject: 'Reset Your Rajbir Momos Center Admin Password',
         text: textBody,
         html: htmlBody,
       }),
@@ -298,18 +364,23 @@ async function sendOwnerCredentialEmail(params: {
   throw new Error('No email transport configured.');
 }
 
-function createAdminToken(user: {
-  id: string;
-  username: string;
-  email: string;
-  role: AdminRole;
-}): string {
+function createAdminToken(
+  user: {
+    id: string;
+    username: string;
+    email: string;
+    role: AdminRole;
+  },
+  rememberMe = false
+): string {
+  const now = Date.now();
   const payload: TokenSession = {
     sub: user.id,
     username: user.username,
     email: user.email,
     role: user.role,
-    exp: Date.now() + TOKEN_TTL_MS,
+    iat: now,
+    exp: now + (rememberMe ? REMEMBER_ME_TTL_MS : TOKEN_TTL_MS),
     jti: crypto.randomUUID(),
   };
   const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
@@ -318,6 +389,61 @@ function createAdminToken(user: {
     .update(payloadB64)
     .digest('base64url');
   return `${payloadB64}.${sig}`;
+}
+
+function setSessionCookie(res: Response, token: string, rememberMe: boolean): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'Secure',
+    'SameSite=None',
+    'Partitioned',
+  ];
+  if (rememberMe) {
+    parts.push(`Max-Age=${Math.floor(REMEMBER_ME_TTL_MS / 1000)}`);
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const header = req.headers.cookie;
+  if (!header) return {};
+  const result: Record<string, string> = {};
+  for (const pair of header.split(';')) {
+    const idx = pair.indexOf('=');
+    if (idx === -1) continue;
+    const key = pair.slice(0, idx).trim();
+    const val = pair.slice(idx + 1).trim();
+    if (key) {
+      try {
+        result[key] = decodeURIComponent(val);
+      } catch {
+        result[key] = val;
+      }
+    }
+  }
+  return result;
+}
+
+function extractAuthCredential(req: Request): { token?: string; source?: 'bearer' | 'cookie' } {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return { token: bearer, source: 'bearer' };
+  }
+  const cookies = parseCookies(req);
+  if (cookies[SESSION_COOKIE_NAME]) {
+    return { token: cookies[SESSION_COOKIE_NAME], source: 'cookie' };
+  }
+  return {};
 }
 
 function verifyAdminToken(token: string | undefined): TokenSession | null {
@@ -347,36 +473,71 @@ function verifyAdminToken(token: string | undefined): TokenSession | null {
       typeof decoded.exp !== 'number' ||
       Date.now() > decoded.exp ||
       typeof decoded.sub !== 'string' ||
-      typeof decoded.username !== 'string'
+      typeof decoded.username !== 'string' ||
+      typeof decoded.jti !== 'string'
     ) {
       return null;
     }
+
+    if (isTokenRevoked(decoded.jti)) {
+      return null;
+    }
+
+    const mode = getAuthMode();
+    if (mode === 'claimed' && decoded.sub !== 'env-admin') {
+      const user = readAdminUsers().find((u) => u.id === decoded.sub);
+      if (!user) return null;
+      const issuedAt = typeof decoded.iat === 'number' ? decoded.iat : 0;
+      if (user.passwordChangedAt > 0 && issuedAt < user.passwordChangedAt) {
+        return null;
+      }
+    }
+
     return {
       sub: decoded.sub,
       username: decoded.username,
       email: typeof decoded.email === 'string' ? decoded.email : '',
       role: decoded.role,
+      iat: typeof decoded.iat === 'number' ? decoded.iat : 0,
       exp: decoded.exp,
-      jti: typeof decoded.jti === 'string' ? decoded.jti : '',
+      jti: decoded.jti,
     };
   } catch {
     return null;
   }
 }
 
-function extractBearerToken(req: Request): string | undefined {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) return undefined;
-  return authHeader.slice(7).trim();
+function isSameOriginRequest(req: Request): boolean {
+  if (req.headers['x-requested-with'] === 'RajbirAdmin') return true;
+  const origin = req.headers.origin;
+  if (!origin || typeof origin !== 'string') return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const expectedHost = (req.headers['x-forwarded-host'] || req.get('host') || '')
+      .toString()
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    return Boolean(expectedHost && originHost === expectedHost);
+  } catch {
+    return false;
+  }
 }
 
 function requireAdmin(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
-  const session = verifyAdminToken(extractBearerToken(req));
+  const { token, source } = extractAuthCredential(req);
+  const session = verifyAdminToken(token);
   if (!session) {
     res.status(401).json({ error: 'Unauthorized. Please log in to the Admin Dashboard.' });
     return;
   }
+  const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
+  if (source === 'cookie' && mutating && !isSameOriginRequest(req)) {
+    res.status(403).json({ error: 'Cross-site request blocked.' });
+    return;
+  }
   req.adminUser = session;
+  req.authSource = source;
   next();
 }
 
@@ -927,13 +1088,20 @@ async function startServer() {
     res.send(`User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nSitemap: ${baseUrl}/sitemap.xml\n`);
   });
 
-  // Admin auth status (locked to OWNER_ADMIN_EMAIL + dynamic email OTP)
+  // Prevent browser/proxy caching on all admin auth & CMS routes
+  app.use('/api/admin', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
+
+  // Admin auth status
   app.get('/api/admin/status', (req, res) => {
-    const session = verifyAdminToken(extractBearerToken(req));
+    const mode = getAuthMode();
+    const { token } = extractAuthCredential(req);
+    const session = verifyAdminToken(token);
     res.json({
-      mode: 'email_otp',
+      mode,
       emailConfigured: isEmailDeliveryConfigured(),
-      ownerEmailMasked: maskEmail(OWNER_ADMIN_EMAIL),
       authenticated: Boolean(session),
       user: session
         ? {
@@ -946,38 +1114,174 @@ async function startServer() {
     });
   });
 
-  // Step 1 of Login: Generate dynamic password and send ONLY to OWNER_ADMIN_EMAIL
-  app.post('/api/admin/request-password', express.json({ limit: '16kb' }), async (req, res) => {
-    const clientIp = req.ip || 'unknown';
-    if (isRateLimited(otpRequests, clientIp, MAX_OTP_REQUESTS_PER_WINDOW)) {
-      res.status(429).json({
-        error: 'Too many password requests. Please wait 15 minutes and try again.',
+  // One-time Initial Admin Account Setup (only available when unclaimed & no env password is set)
+  app.post('/api/admin/setup', express.json({ limit: '16kb' }), (req, res) => {
+    if (getAuthMode() !== 'unclaimed') {
+      res.status(409).json({
+        error: 'Initial admin account has already been configured. Please log in instead.',
       });
       return;
     }
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const identifier = sanitizeText(body.identifier, 120, '').toLowerCase();
+    const username = sanitizeText(body.username, 60, '') || 'Admin';
+    const email = sanitizeText(body.email, 120, '').toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+    const rememberMe = Boolean(body.rememberMe);
 
-    if (!identifier) {
-      res.status(400).json({ error: 'Please enter the authorized owner email or approved User ID.' });
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid admin email address.' });
+      return;
+    }
+    if (password.length < 8 || password.length > 128) {
+      res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPasswordScrypt(password, salt);
+    const now = Date.now();
+    const newUser: AdminUserRecord = {
+      id: `admin-${crypto.randomUUID()}`,
+      username,
+      email,
+      role: 'super_admin',
+      salt,
+      hash,
+      passwordChangedAt: now,
+      createdAt: new Date(now).toISOString(),
+    };
+
+    atomicWriteJson(USERS_FILE, [newUser]);
+
+    const token = createAdminToken(
+      {
+        id: newUser.id,
+        username: newUser.username,
+        email: newUser.email,
+        role: newUser.role,
+      },
+      rememberMe
+    );
+    setSessionCookie(res, token, rememberMe);
+
+    res.status(201).json({
+      token,
+      mode: 'claimed',
+      user: {
+        id: newUser.id,
+        username: newUser.username,
+        email: newUser.email,
+        role: newUser.role,
+      },
+    });
+  });
+
+  // Email & Password Login
+  app.post('/api/admin/login', express.json({ limit: '16kb' }), (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (isRateLimited(loginFailures, clientIp, MAX_FAILURES_PER_WINDOW)) {
+      res.status(429).json({
+        error: 'Too many failed login attempts. Please wait 15 minutes and try again.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const email = sanitizeText(body.email, 120, '').toLowerCase();
+    const password = typeof body.password === 'string' ? body.password : '';
+    const rememberMe = Boolean(body.rememberMe);
+
+    if (!isValidEmail(email) || !password) {
+      recordWindowEvent(loginFailures, clientIp);
+      res.status(401).json({ error: 'Invalid Email or Password' });
+      return;
+    }
+
+    const mode = getAuthMode();
+    if (mode === 'unclaimed') {
+      res.status(400).json({
+        error: 'Admin account is not set up yet. Complete initial setup first.',
+      });
+      return;
+    }
+
+    if (mode === 'env') {
+      const emailMatches = !ADMIN_ENV_EMAIL || email === ADMIN_ENV_EMAIL;
+      const passwordMatches = verifyEnvPassword(password);
+      if (!emailMatches || !passwordMatches) {
+        recordWindowEvent(loginFailures, clientIp);
+        res.status(401).json({ error: 'Invalid Email or Password' });
+        return;
+      }
+
+      loginFailures.delete(clientIp);
+      const envUser = {
+        id: 'env-admin',
+        username: 'Administrator',
+        email: ADMIN_ENV_EMAIL || email,
+        role: 'super_admin' as AdminRole,
+      };
+      const token = createAdminToken(envUser, rememberMe);
+      setSessionCookie(res, token, rememberMe);
+      res.json({ token, mode: 'env', user: envUser });
       return;
     }
 
     const users = readAdminUsers();
-    let matchedUser: AdminUserRecord | undefined;
-
-    if (identifier === OWNER_ADMIN_EMAIL || identifier === 'owner' || identifier === 'admin') {
-      matchedUser = users[0];
-    } else if (!identifier.includes('@')) {
-      matchedUser = users.find((u) => u.username.toLowerCase() === identifier);
+    const matched = users.find((u) => u.email.toLowerCase() === email);
+    if (!matched || !verifyPasswordAgainstHash(password, matched.salt, matched.hash)) {
+      recordWindowEvent(loginFailures, clientIp);
+      res.status(401).json({ error: 'Invalid Email or Password' });
+      return;
     }
 
-    if (!matchedUser) {
-      recordWindowEvent(otpRequests, clientIp);
-      res.status(403).json({
+    loginFailures.delete(clientIp);
+    const sessionUser = {
+      id: matched.id,
+      username: matched.username,
+      email: matched.email,
+      role: matched.role,
+    };
+    const token = createAdminToken(sessionUser, rememberMe);
+    setSessionCookie(res, token, rememberMe);
+    res.json({ token, mode: 'claimed', user: sessionUser });
+  });
+
+  // Secure Logout (revokes server token jti and clears HttpOnly session cookie)
+  app.post('/api/admin/logout', (req, res) => {
+    const { token } = extractAuthCredential(req);
+    const session = verifyAdminToken(token);
+    if (session) {
+      revokeToken(session.jti, session.exp);
+    }
+    clearSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  // Forgot Password — Sends single-use time-limited reset link to registered email
+  app.post('/api/admin/forgot-password', express.json({ limit: '16kb' }), async (req, res) => {
+    const clientIp = req.ip || 'unknown';
+    if (isRateLimited(resetRequests, clientIp, MAX_RESET_REQUESTS_PER_WINDOW)) {
+      res.status(429).json({
+        error: 'Too many password reset requests. Please wait 15 minutes and try again.',
+      });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const email = sanitizeText(body.email, 120, '').toLowerCase();
+
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const mode = getAuthMode();
+    if (mode === 'env') {
+      res.status(400).json({
         error:
-          'Access restricted. Credentials can only be generated for the authorized owner email or an approved User ID.',
+          'Admin credentials are currently managed by the ADMIN_PASSWORD secret. Update it in AI Studio Secrets.',
       });
       return;
     }
@@ -985,146 +1289,271 @@ async function startServer() {
     if (!isEmailDeliveryConfigured()) {
       res.status(503).json({
         error:
-          'Email delivery is not configured yet. Add SMTP_USER & SMTP_PASS (Gmail App Password) or RESEND_API_KEY in Secrets so login passwords can be emailed.',
+          'Email delivery is not configured yet. Add SMTP_USER & SMTP_PASS (Gmail App Password) or RESEND_API_KEY in Secrets to send reset links.',
       });
       return;
     }
 
-    recordWindowEvent(otpRequests, clientIp);
+    recordWindowEvent(resetRequests, clientIp);
 
-    const autoPassword = generateAutoPassword();
-    const normalized = normalizeOtpInput(autoPassword);
-    const salt = crypto.randomBytes(16).toString('hex');
-    const hash = hashPasswordScrypt(normalized, salt);
-    const challengeId = crypto.randomUUID();
+    const genericSuccess = {
+      ok: true,
+      message: 'If that email is registered, a password reset link has been sent to your inbox.',
+    };
 
-    const activeChallenges = readOtpChallenges().filter(
-      (c) => c.userId !== matchedUser!.id
-    );
-    activeChallenges.push({
-      challengeId,
-      userId: matchedUser.id,
-      username: matchedUser.username,
-      email: OWNER_ADMIN_EMAIL,
-      role: matchedUser.role,
-      salt,
-      hash,
-      expiresAt: Date.now() + OTP_TTL_MS,
-      attempts: 0,
+    const user = readAdminUsers().find((u) => u.email.toLowerCase() === email);
+    if (!user) {
+      res.json(genericSuccess);
+      return;
+    }
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashResetToken(rawToken);
+    const activeTokens = readResetTokens().filter((t) => t.userId !== user.id);
+    activeTokens.push({
+      tokenHash,
+      userId: user.id,
+      email: user.email,
+      expiresAt: Date.now() + RESET_TOKEN_TTL_MS,
       createdAt: new Date().toISOString(),
     });
-    atomicWriteJson(OTP_FILE, activeChallenges);
+    atomicWriteJson(RESET_TOKENS_FILE, activeTokens);
+
+    const resetUrl = `${getPublicBaseUrl(req)}/admin/reset-password?token=${encodeURIComponent(rawToken)}`;
 
     try {
-      await sendOwnerCredentialEmail({
-        subject: `Rajbir Momos Admin Password (${matchedUser.username})`,
-        requestedIdentifier: identifier,
-        autoPassword,
-        reason: 'login',
+      await sendPasswordResetEmail({
+        toEmail: user.email,
+        username: user.username,
+        resetUrl,
         clientIp,
       });
     } catch (err) {
-      console.error('Failed to send owner credential email:', err);
+      console.error('Failed to send password reset email:', err);
       res.status(502).json({
         error:
-          'Could not send email via configured mail settings. Verify SMTP_USER, SMTP_PASS, or RESEND_API_KEY in Secrets.',
+          'Could not send password reset email. Verify SMTP_USER, SMTP_PASS, or RESEND_API_KEY in Secrets.',
       });
       return;
     }
 
-    res.json({
-      challengeId,
-      expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
-      maskedRecipient: maskEmail(OWNER_ADMIN_EMAIL),
-      message: `An auto-generated login password has been sent to ${maskEmail(OWNER_ADMIN_EMAIL)}.`,
-    });
+    res.json(genericSuccess);
   });
 
-  // Step 2 of Login: Verify auto-generated password sent to OWNER_ADMIN_EMAIL
-  app.post('/api/admin/verify-password', express.json({ limit: '16kb' }), (req, res) => {
+  // Verify Password Reset Token (without consuming it)
+  app.get('/api/admin/verify-reset-token', (req, res) => {
+    const rawToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    if (!/^[a-f0-9]{64}$/i.test(rawToken)) {
+      res.json({ valid: false });
+      return;
+    }
+
+    const incomingHashBuf = Buffer.from(hashResetToken(rawToken), 'hex');
+    const activeTokens = readResetTokens();
+    const matched = activeTokens.find((entry) => {
+      try {
+        const storedBuf = Buffer.from(entry.tokenHash, 'hex');
+        return storedBuf.length === incomingHashBuf.length && crypto.timingSafeEqual(storedBuf, incomingHashBuf);
+      } catch {
+        return false;
+      }
+    });
+
+    if (!matched) {
+      res.json({ valid: false });
+      return;
+    }
+
+    res.json({ valid: true, emailMasked: maskEmail(matched.email) });
+  });
+
+  // Reset Password using verified single-use email token
+  app.post('/api/admin/reset-password', express.json({ limit: '16kb' }), (req, res) => {
     const clientIp = req.ip || 'unknown';
     if (isRateLimited(loginFailures, clientIp, MAX_FAILURES_PER_WINDOW)) {
-      res.status(429).json({
-        error: 'Too many incorrect password attempts. Please wait 15 minutes and try again.',
-      });
+      res.status(429).json({ error: 'Too many attempts. Please wait 15 minutes and try again.' });
       return;
     }
 
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-    const challengeId = sanitizeText(body.challengeId, 80, '');
-    const enteredPassword = typeof body.password === 'string' ? normalizeOtpInput(body.password) : '';
+    const rawToken = typeof body.token === 'string' ? body.token.trim() : '';
+    const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
 
-    if (!challengeId || !enteredPassword) {
-      res.status(400).json({ error: 'Request an emailed password first and enter it below.' });
-      return;
-    }
-
-    const challenges = readOtpChallenges();
-    const targetIdx = challenges.findIndex((c) => c.challengeId === challengeId);
-    if (targetIdx === -1) {
+    if (!/^[a-f0-9]{64}$/i.test(rawToken)) {
       recordWindowEvent(loginFailures, clientIp);
-      res.status(401).json({ error: 'Password expired or invalid. Please request a fresh password.' });
+      res.status(400).json({ error: 'Invalid or expired password reset link.' });
+      return;
+    }
+    if (newPassword.length < 8 || newPassword.length > 128) {
+      res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
       return;
     }
 
-    const challenge = challenges[targetIdx];
-    if (Date.now() > challenge.expiresAt || challenge.attempts >= 5) {
-      challenges.splice(targetIdx, 1);
-      atomicWriteJson(OTP_FILE, challenges);
-      recordWindowEvent(loginFailures, clientIp);
-      res.status(401).json({ error: 'This password has expired or exceeded max tries. Request a new one.' });
-      return;
-    }
-
-    if (!verifyPasswordAgainstHash(enteredPassword, challenge.salt, challenge.hash)) {
-      challenge.attempts += 1;
-      if (challenge.attempts >= 5) {
-        challenges.splice(targetIdx, 1);
+    const incomingHashBuf = Buffer.from(hashResetToken(rawToken), 'hex');
+    const activeTokens = readResetTokens();
+    const idx = activeTokens.findIndex((entry) => {
+      try {
+        const storedBuf = Buffer.from(entry.tokenHash, 'hex');
+        return storedBuf.length === incomingHashBuf.length && crypto.timingSafeEqual(storedBuf, incomingHashBuf);
+      } catch {
+        return false;
       }
-      atomicWriteJson(OTP_FILE, challenges);
-      recordWindowEvent(loginFailures, clientIp);
-      res.status(401).json({
-        error:
-          challenge.attempts >= 5
-            ? 'Too many incorrect attempts. Request a fresh password via email.'
-            : 'Incorrect password. Check your owner email inbox and try again.',
-      });
-      return;
-    }
-
-    // Consume single-use password immediately so next login requires a fresh emailed password
-    challenges.splice(targetIdx, 1);
-    atomicWriteJson(OTP_FILE, challenges);
-    loginFailures.delete(clientIp);
-
-    const token = createAdminToken({
-      id: challenge.userId,
-      username: challenge.username,
-      email: challenge.email,
-      role: challenge.role,
     });
 
+    if (idx === -1) {
+      recordWindowEvent(loginFailures, clientIp);
+      res.status(400).json({ error: 'This password reset link is invalid or has expired.' });
+      return;
+    }
+
+    const resetEntry = activeTokens[idx];
+    const users = readAdminUsers();
+    const userIdx = users.findIndex((u) => u.id === resetEntry.userId);
+    if (userIdx === -1) {
+      activeTokens.splice(idx, 1);
+      atomicWriteJson(RESET_TOKENS_FILE, activeTokens);
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    const salt = crypto.randomBytes(16).toString('hex');
+    const hash = hashPasswordScrypt(newPassword, salt);
+    users[userIdx] = {
+      ...users[userIdx],
+      salt,
+      hash,
+      passwordChangedAt: Date.now(),
+    };
+
+    atomicWriteJson(USERS_FILE, users);
+    activeTokens.splice(idx, 1);
+    atomicWriteJson(RESET_TOKENS_FILE, activeTokens);
+    clearSessionCookie(res);
+
     res.json({
-      token,
-      user: {
-        id: challenge.userId,
-        username: challenge.username,
-        email: challenge.email,
-        role: challenge.role,
-      },
+      ok: true,
+      message: 'Password reset successfully. Please log in with your new password.',
     });
   });
 
-  // Admin User IDs Management (Super Admin only — new User IDs auto-generate a password sent to OWNER_ADMIN_EMAIL)
+  // Update Admin Profile (Name / Email)
+  app.put('/api/admin/profile', requireAdmin, express.json({ limit: '16kb' }), (req: AuthenticatedRequest, res) => {
+    if (getAuthMode() !== 'claimed' || !req.adminUser) {
+      res.status(400).json({ error: 'Profile updates are unavailable in environment-secret mode.' });
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const username = sanitizeText(body.username, 60, '');
+    const email = sanitizeText(body.email, 120, '').toLowerCase();
+
+    if (username.length < 2) {
+      res.status(400).json({ error: 'Display name must be at least 2 characters.' });
+      return;
+    }
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Please enter a valid email address.' });
+      return;
+    }
+
+    const users = readAdminUsers();
+    const targetIdx = users.findIndex((u) => u.id === req.adminUser!.sub);
+    if (targetIdx === -1) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+    if (users.some((u, i) => i !== targetIdx && u.email.toLowerCase() === email)) {
+      res.status(409).json({ error: 'That email address is already registered to another admin.' });
+      return;
+    }
+
+    users[targetIdx] = {
+      ...users[targetIdx],
+      username,
+      email,
+    };
+    atomicWriteJson(USERS_FILE, users);
+
+    const updatedUser = {
+      id: users[targetIdx].id,
+      username: users[targetIdx].username,
+      email: users[targetIdx].email,
+      role: users[targetIdx].role,
+    };
+    const token = createAdminToken(updatedUser, false);
+    setSessionCookie(res, token, false);
+    res.json({ token, user: updatedUser });
+  });
+
+  // Change Password (while logged in)
+  app.post(
+    '/api/admin/change-password',
+    requireAdmin,
+    express.json({ limit: '16kb' }),
+    (req: AuthenticatedRequest, res) => {
+      if (getAuthMode() !== 'claimed' || !req.adminUser) {
+        res.status(400).json({ error: 'Password changes are unavailable in environment-secret mode.' });
+        return;
+      }
+
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : '';
+      const newPassword = typeof body.newPassword === 'string' ? body.newPassword : '';
+
+      if (!currentPassword || newPassword.length < 8 || newPassword.length > 128) {
+        res.status(400).json({
+          error: 'Enter your current password and a new password between 8 and 128 characters.',
+        });
+        return;
+      }
+
+      const users = readAdminUsers();
+      const targetIdx = users.findIndex((u) => u.id === req.adminUser!.sub);
+      if (targetIdx === -1) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      if (!verifyPasswordAgainstHash(currentPassword, users[targetIdx].salt, users[targetIdx].hash)) {
+        res.status(401).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPasswordScrypt(newPassword, salt);
+      const changedAt = Date.now();
+      users[targetIdx] = {
+        ...users[targetIdx],
+        salt,
+        hash,
+        passwordChangedAt: changedAt,
+      };
+      atomicWriteJson(USERS_FILE, users);
+
+      const refreshedToken = createAdminToken(
+        {
+          id: users[targetIdx].id,
+          username: users[targetIdx].username,
+          email: users[targetIdx].email,
+          role: users[targetIdx].role,
+        },
+        false
+      );
+      setSessionCookie(res, refreshedToken, false);
+      res.json({ ok: true, token: refreshedToken, message: 'Password updated successfully.' });
+    }
+  );
+
+  // Staff Admin Accounts Management (Super Admin only)
   app.get('/api/admin/users', requireAdmin, requireSuperAdmin, (_req, res) => {
     const users = readAdminUsers().map((u) => ({
       id: u.id,
       username: u.username,
-      email: OWNER_ADMIN_EMAIL,
+      email: u.email,
       role: u.role,
       createdAt: u.createdAt,
     }));
-    res.json({ users, ownerEmailMasked: maskEmail(OWNER_ADMIN_EMAIL) });
+    res.json({ users });
   });
 
   app.post(
@@ -1132,76 +1561,75 @@ async function startServer() {
     requireAdmin,
     requireSuperAdmin,
     express.json({ limit: '16kb' }),
-    async (req, res) => {
+    (req, res) => {
+      if (getAuthMode() !== 'claimed') {
+        res.status(400).json({ error: 'Team accounts require claimed admin mode.' });
+        return;
+      }
+
       const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-      const username = sanitizeText(body.username, 40, '').toLowerCase().replace(/[^a-z0-9._-]/g, '');
+      const username = sanitizeText(body.username, 60, '');
+      const email = sanitizeText(body.email, 120, '').toLowerCase();
+      const password = typeof body.password === 'string' ? body.password : '';
       const role: AdminRole = body.role === 'super_admin' ? 'super_admin' : 'editor';
 
-      if (username.length < 3) {
-        res.status(400).json({ error: 'User ID must be at least 3 characters (letters, numbers, ., _, -).' });
+      if (username.length < 2) {
+        res.status(400).json({ error: 'Name / username must be at least 2 characters.' });
+        return;
+      }
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Please enter a valid email address.' });
+        return;
+      }
+      if (password.length < 8 || password.length > 128) {
+        res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
         return;
       }
 
       const users = readAdminUsers();
-      if (users.some((u) => u.username === username)) {
-        res.status(409).json({ error: 'That User ID already exists.' });
+      if (users.some((u) => u.email.toLowerCase() === email)) {
+        res.status(409).json({ error: 'An admin account with this email already exists.' });
         return;
       }
 
-      if (!isEmailDeliveryConfigured()) {
-        res.status(503).json({
-          error:
-            'Configure SMTP_USER & SMTP_PASS or RESEND_API_KEY in Secrets before creating new User IDs.',
-        });
-        return;
-      }
-
+      const salt = crypto.randomBytes(16).toString('hex');
+      const hash = hashPasswordScrypt(password, salt);
+      const now = Date.now();
       const created: AdminUserRecord = {
         id: `admin-${crypto.randomUUID()}`,
         username,
-        email: OWNER_ADMIN_EMAIL,
+        email,
         role,
-        createdAt: new Date().toISOString(),
+        salt,
+        hash,
+        passwordChangedAt: now,
+        createdAt: new Date(now).toISOString(),
       };
       users.push(created);
       atomicWriteJson(USERS_FILE, users);
-
-      const autoPassword = generateAutoPassword();
-      try {
-        await sendOwnerCredentialEmail({
-          subject: `New Rajbir Momos Admin User ID Created: ${username}`,
-          requestedIdentifier: `${username} (${role})`,
-          autoPassword,
-          reason: 'new_user',
-          clientIp: req.ip || 'unknown',
-        });
-      } catch (err) {
-        console.error('Failed to email new User ID notification:', err);
-      }
 
       res.status(201).json({
         user: {
           id: created.id,
           username: created.username,
-          email: OWNER_ADMIN_EMAIL,
+          email: created.email,
           role: created.role,
           createdAt: created.createdAt,
         },
-        message: `User ID "${username}" created. Every login for "${username}" will send a fresh auto-generated password to ${maskEmail(OWNER_ADMIN_EMAIL)}.`,
       });
     }
   );
 
   app.delete('/api/admin/users/:id', requireAdmin, requireSuperAdmin, (req: AuthenticatedRequest, res) => {
     const targetId = req.params.id;
-    if (targetId === 'owner-primary' || targetId === req.adminUser?.sub) {
-      res.status(400).json({ error: 'The primary owner account cannot be deleted.' });
+    if (targetId === req.adminUser?.sub) {
+      res.status(400).json({ error: 'You cannot delete the currently signed-in account.' });
       return;
     }
     const users = readAdminUsers();
     const filtered = users.filter((u) => u.id !== targetId);
     if (filtered.length === users.length) {
-      res.status(404).json({ error: 'User ID not found.' });
+      res.status(404).json({ error: 'Account not found.' });
       return;
     }
     atomicWriteJson(USERS_FILE, filtered);

@@ -16,7 +16,7 @@ import { ContactUsPage } from './pages/ContactUsPage';
 import { GalleryPage } from './pages/GalleryPage';
 import { HomePage } from './pages/HomePage';
 import { OurMenuPage } from './pages/OurMenuPage';
-import { PageRoute, ROUTES, normalizeRoute } from './types/routes';
+import { PageRoute, ROUTES, getAdminSubroute, normalizeRoute } from './types/routes';
 
 export default function App() {
   const [currentRoute, setCurrentRoute] = useState<PageRoute>(() =>
@@ -28,8 +28,13 @@ export default function App() {
   const [isPreviewingDraft, setIsPreviewingDraft] = useState(false);
 
   const [adminToken, setAdminToken] = useState<string | null>(null);
-  const [adminInitialSection, setAdminInitialSection] =
-    useState<AdminSectionId>('dashboard');
+  const [adminInitialSection, setAdminInitialSection] = useState<AdminSectionId>(() => {
+    const sub = getAdminSubroute(window.location.pathname);
+    if (sub && sub !== 'login' && sub !== 'reset-password') {
+      return sub;
+    }
+    return 'dashboard';
+  });
 
   const [activeCategory, setActiveCategory] = useState<'All' | MenuCategory>('All');
   const [cart, setCart] = useState<OrderCartItem[]>([]);
@@ -175,7 +180,12 @@ export default function App() {
 
   const handleOpenAdmin = (section: AdminSectionId = 'dashboard') => {
     setAdminInitialSection(section);
-    navigate('/admin');
+    const targetPath = `/admin/${section}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath);
+    }
+    setCurrentRoute('/admin');
+    window.scrollTo({ top: 0, behavior: 'auto' });
   };
 
   const brandVars = {

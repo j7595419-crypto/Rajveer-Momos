@@ -44,12 +44,16 @@ export async function uploadFilesToServer(
     )
   );
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'RajbirAdmin',
+  };
+  if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
+
   const res = await fetch('/api/admin/upload', {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${adminToken}`,
-    },
+    credentials: 'include',
+    headers,
     body: JSON.stringify({ files: encoded }),
   });
 

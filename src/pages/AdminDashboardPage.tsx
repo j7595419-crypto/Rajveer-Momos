@@ -43,7 +43,7 @@ import {
   OffersEditor,
   ProfileRolesEditor,
 } from '../components/admin/AdminCatalogEditors';
-import { PageRoute } from '../types/routes';
+import { PageRoute, getAdminSubroute } from '../types/routes';
 
 export type AdminSectionId =
   | 'dashboard'
@@ -95,9 +95,19 @@ export function AdminDashboardPage({
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const [statusLoading, setStatusLoading] = useState(true);
+  const [authMode, setAuthMode] = useState<'env' | 'claimed' | 'unclaimed'>('unclaimed');
   const [emailConfigured, setEmailConfigured] = useState(false);
-  const [ownerEmailMasked, setOwnerEmailMasked] = useState('j7*****9@gmail.com');
   const [userSession, setUserSession] = useState<AdminUserSession | null>(null);
+  const [cookieAuthenticated, setCookieAuthenticated] = useState(false);
+
+  const [authView, setAuthView] = useState<'login' | 'forgot' | 'reset'>(() => {
+    const sub = getAdminSubroute(window.location.pathname);
+    return sub === 'reset-password' ? 'reset' : 'login';
+  });
+  const [resetToken, setResetToken] = useState<string>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('token') || '';
+  });
 
   const [draft, setDraft] = useState<StoreDataPayload>(publishedData);
   const [hasUnpublishedChanges, setHasUnpublishedChanges] = useState(false);
@@ -108,20 +118,72 @@ export function AdminDashboardPage({
   const [errorBanner, setErrorBanner] = useState('');
   const [confirmAction, setConfirmAction] = useState<'publish' | 'discard' | null>(null);
 
+  const syncUrlToSection = useCallback((section: AdminSectionId, replace = false) => {
+    const targetPath = `/admin/${section}`;
+    if (window.location.pathname !== targetPath) {
+      if (replace) {
+        window.history.replaceState(null, '', targetPath);
+      } else {
+        window.history.pushState(null, '', targetPath);
+      }
+    }
+  }, []);
+
+  const selectSection = useCallback(
+    (section: AdminSectionId) => {
+      setActiveSection(section);
+      syncUrlToSection(section);
+    },
+    [syncUrlToSection]
+  );
+
   useEffect(() => {
     setActiveSection(initialSection);
   }, [initialSection]);
 
+  useEffect(() => {
+    const onPopState = () => {
+      const sub = getAdminSubroute(window.location.pathname);
+      if (sub === 'reset-password') {
+        const params = new URLSearchParams(window.location.search);
+        setResetToken(params.get('token') || '');
+        setAuthView('reset');
+      } else if (sub === 'login') {
+        setAuthView('login');
+      } else if (sub) {
+        setActiveSection(sub);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const authHeaders = useCallback(
+    (token: string | null): Record<string, string> => {
+      const headers: Record<string, string> = { 'X-Requested-With': 'RajbirAdmin' };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      return headers;
+    },
+    []
+  );
+
   const loadWorkspace = useCallback(
-    async (token: string) => {
+    async (token: string | null) => {
       try {
         const [cmsRes, enqRes] = await Promise.all([
-          fetch('/api/admin/cms', { headers: { Authorization: `Bearer ${token}` } }),
-          fetch('/api/admin/enquiries', { headers: { Authorization: `Bearer ${token}` } }),
+          fetch('/api/admin/cms', {
+            credentials: 'include',
+            headers: authHeaders(token),
+          }),
+          fetch('/api/admin/enquiries', {
+            credentials: 'include',
+            headers: authHeaders(token),
+          }),
         ]);
 
         if (cmsRes.status === 401 || enqRes.status === 401) {
           onTokenChange(null);
+          setCookieAuthenticated(false);
           setUserSession(null);
           return;
         }
@@ -152,26 +214,38 @@ export function AdminDashboardPage({
     let cancelled = false;
     setStatusLoading(true);
     fetch('/api/admin/status', {
-      headers: adminToken ? { Authorization: `Bearer ${adminToken}` } : {},
+      credentials: 'include',
+      headers: authHeaders(adminToken),
     })
       .then((res) => res.json())
       .then(
         (data: {
-          mode: 'email_otp';
+          mode: 'env' | 'claimed' | 'unclaimed';
           emailConfigured?: boolean;
-          ownerEmailMasked?: string;
           authenticated: boolean;
           user: AdminUserSession | null;
         }) => {
           if (cancelled) return;
+          setAuthMode(data.mode);
           setEmailConfigured(Boolean(data.emailConfigured));
-          if (data.ownerEmailMasked) setOwnerEmailMasked(data.ownerEmailMasked);
-          if (adminToken && data.authenticated && data.user) {
+          if (data.authenticated && data.user) {
             setUserSession(data.user);
+            setCookieAuthenticated(true);
             loadWorkspace(adminToken);
+            const sub = getAdminSubroute(window.location.pathname);
+            if (!sub || sub === 'login' || sub === 'reset-password') {
+              setActiveSection(initialSection || 'dashboard');
+              syncUrlToSection(initialSection || 'dashboard', true);
+            }
           } else {
             if (adminToken) onTokenChange(null);
+            setCookieAuthenticated(false);
             setUserSession(null);
+            const sub = getAdminSubroute(window.location.pathname);
+            if (sub !== 'reset-password' && window.location.pathname !== '/admin/login') {
+              window.history.replaceState(null, '', '/admin/login');
+              setAuthView('login');
+            }
           }
         }
       )
@@ -185,23 +259,44 @@ export function AdminDashboardPage({
     return () => {
       cancelled = true;
     };
-  }, [adminToken, loadWorkspace, onTokenChange]);
+  }, [adminToken, authHeaders, initialSection, loadWorkspace, onTokenChange, syncUrlToSection]);
 
   const showSuccess = (msg: string) => {
     setBannerNotice(msg);
     setTimeout(() => setBannerNotice(''), 3200);
   };
 
-  const handleAuthenticated = (token: string, user: AdminUserSession) => {
+  const handleAuthenticated = (
+    token: string,
+    user: AdminUserSession,
+    mode: 'env' | 'claimed'
+  ) => {
+    setAuthMode(mode);
     setUserSession(user);
+    setCookieAuthenticated(true);
     onTokenChange(token);
+    setActiveSection('dashboard');
+    syncUrlToSection('dashboard', true);
+    loadWorkspace(token);
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/admin/logout', {
+        method: 'POST',
+        credentials: 'include',
+        headers: authHeaders(adminToken),
+      });
+    } catch {
+      // Clear local session state even if network is unreachable
+    }
     onTokenChange(null);
+    setCookieAuthenticated(false);
     setUserSession(null);
     setErrorBanner('');
     setBannerNotice('');
+    setAuthView('login');
+    window.history.replaceState(null, '', '/admin/login');
   };
 
   const handleDraftUpdate = (updater: (prev: StoreDataPayload) => StoreDataPayload) => {
@@ -209,21 +304,24 @@ export function AdminDashboardPage({
     setHasUnpublishedChanges(true);
   };
 
+  const isAuthenticated = Boolean(userSession && (adminToken || cookieAuthenticated));
+
   const handleSaveDraft = async (): Promise<StoreDataPayload | null> => {
-    if (!adminToken) return null;
+    if (!isAuthenticated) return null;
     setSaving(true);
     setErrorBanner('');
     try {
       const res = await fetch('/api/admin/cms/draft', {
         method: 'PUT',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+          ...authHeaders(adminToken),
         },
         body: JSON.stringify(draft),
       });
       if (res.status === 401) {
-        handleLogout();
+        await handleLogout();
         return null;
       }
       const data = (await res.json()) as {
@@ -255,21 +353,22 @@ export function AdminDashboardPage({
   };
 
   const handlePublishConfirmed = async () => {
-    if (!adminToken) return;
+    if (!isAuthenticated) return;
     setConfirmAction(null);
     setSaving(true);
     setErrorBanner('');
     try {
       const res = await fetch('/api/admin/cms/publish', {
         method: 'POST',
+        credentials: 'include',
         headers: {
           'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
+          ...authHeaders(adminToken),
         },
         body: JSON.stringify(draft),
       });
       if (res.status === 401) {
-        handleLogout();
+        await handleLogout();
         return;
       }
       const data = (await res.json()) as {
@@ -293,17 +392,18 @@ export function AdminDashboardPage({
   };
 
   const handleDiscardConfirmed = async () => {
-    if (!adminToken) return;
+    if (!isAuthenticated) return;
     setConfirmAction(null);
     setSaving(true);
     setErrorBanner('');
     try {
       const res = await fetch('/api/admin/cms/discard', {
         method: 'POST',
-        headers: { Authorization: `Bearer ${adminToken}` },
+        credentials: 'include',
+        headers: authHeaders(adminToken),
       });
       if (res.status === 401) {
-        handleLogout();
+        await handleLogout();
         return;
       }
       const data = (await res.json()) as { draft?: StoreDataPayload };
@@ -325,14 +425,25 @@ export function AdminDashboardPage({
     showSuccess('Draft reset to clean default content (click Publish Changes to go live)');
   };
 
-  if (!adminToken || !userSession) {
+  if (!isAuthenticated || !userSession) {
     return (
       <AdminAuthGate
+        mode={authMode}
         emailConfigured={emailConfigured}
-        ownerEmailMasked={ownerEmailMasked}
+        initialView={authView}
+        resetToken={resetToken}
         loading={statusLoading}
         settings={publishedData.settings}
         onAuthenticated={handleAuthenticated}
+        onNavigateAuthView={(next) => {
+          setAuthView(next);
+          if (next === 'login') {
+            setResetToken('');
+            window.history.replaceState(null, '', '/admin/login');
+          } else if (next === 'forgot') {
+            window.history.replaceState(null, '', '/admin/login');
+          }
+        }}
         onBackToSite={() => onNavigate('/')}
       />
     );
@@ -370,7 +481,7 @@ export function AdminDashboardPage({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveSection(item.id)}
+                onClick={() => selectSection(item.id)}
                 className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer ${
                   isActive
                     ? 'bg-[#DC2626] text-white'
@@ -442,7 +553,7 @@ export function AdminDashboardPage({
                     key={item.id}
                     type="button"
                     onClick={() => {
-                      setActiveSection(item.id);
+                      selectSection(item.id);
                       setMobileNavOpen(false);
                     }}
                     className={`w-full flex items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl text-xs font-semibold cursor-pointer ${
@@ -641,7 +752,7 @@ export function AdminDashboardPage({
                       <div className="flex items-center justify-between gap-2">
                         <button
                           type="button"
-                          onClick={() => setActiveSection(sec)}
+                          onClick={() => selectSection(sec)}
                           className="text-xs font-bold text-[#DC2626] hover:underline cursor-pointer"
                         >
                           Edit →
@@ -668,7 +779,7 @@ export function AdminDashboardPage({
                   </h2>
                   <button
                     type="button"
-                    onClick={() => setActiveSection('enquiries')}
+                    onClick={() => selectSection('enquiries')}
                     className="text-xs font-bold text-[#DC2626] hover:underline cursor-pointer"
                   >
                     View All →
@@ -706,7 +817,7 @@ export function AdminDashboardPage({
             <HomeEditor
               draft={draft}
               onChange={handleDraftUpdate}
-              adminToken={adminToken}
+              adminToken={adminToken || ''}
               onError={setErrorBanner}
             />
           )}
@@ -715,7 +826,7 @@ export function AdminDashboardPage({
             <AboutEditor
               draft={draft}
               onChange={handleDraftUpdate}
-              adminToken={adminToken}
+              adminToken={adminToken || ''}
               onError={setErrorBanner}
             />
           )}
@@ -724,7 +835,7 @@ export function AdminDashboardPage({
             <MenuManagerEditor
               draft={draft}
               onChange={handleDraftUpdate}
-              adminToken={adminToken}
+              adminToken={adminToken || ''}
               onError={setErrorBanner}
             />
           )}
@@ -733,7 +844,7 @@ export function AdminDashboardPage({
             <GalleryEditor
               draft={draft}
               onChange={handleDraftUpdate}
-              adminToken={adminToken}
+              adminToken={adminToken || ''}
               onError={setErrorBanner}
             />
           )}
@@ -746,7 +857,7 @@ export function AdminDashboardPage({
             <OffersEditor
               draft={draft}
               onChange={handleDraftUpdate}
-              adminToken={adminToken}
+              adminToken={adminToken || ''}
               onError={setErrorBanner}
             />
           )}
@@ -754,7 +865,7 @@ export function AdminDashboardPage({
           {activeSection === 'enquiries' && (
             <EnquiriesEditor
               enquiries={enquiries}
-              adminToken={adminToken}
+              adminToken={adminToken || ''}
               onEnquiriesChange={setEnquiries}
               onError={setErrorBanner}
             />
@@ -764,7 +875,7 @@ export function AdminDashboardPage({
             <SettingsEditor
               draft={draft}
               onChange={handleDraftUpdate}
-              adminToken={adminToken}
+              adminToken={adminToken || ''}
               onError={setErrorBanner}
               onResetDefaults={handleResetDefaults}
             />
@@ -774,16 +885,20 @@ export function AdminDashboardPage({
             <SeoEditor
               draft={draft}
               onChange={handleDraftUpdate}
-              adminToken={adminToken}
+              adminToken={adminToken || ''}
               onError={setErrorBanner}
             />
           )}
 
           {activeSection === 'profile' && (
             <ProfileRolesEditor
-              adminToken={adminToken}
-              ownerEmailMasked={ownerEmailMasked}
+              adminToken={adminToken || ''}
+              authMode={authMode === 'env' ? 'env' : 'claimed'}
               user={userSession}
+              onUserUpdated={(nextToken, nextUser) => {
+                onTokenChange(nextToken);
+                setUserSession(nextUser);
+              }}
               onError={setErrorBanner}
             />
           )}

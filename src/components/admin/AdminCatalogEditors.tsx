@@ -938,12 +938,15 @@ export function EnquiriesEditor({
 
   const handleStatusChange = async (id: string, status: CustomerEnquiry['status']) => {
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'RajbirAdmin',
+      };
+      if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
       const res = await fetch(`/api/admin/enquiries/${id}`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
+        credentials: 'include',
+        headers,
         body: JSON.stringify({ status }),
       });
       if (!res.ok) {
@@ -958,9 +961,12 @@ export function EnquiriesEditor({
 
   const handleDelete = async (id: string) => {
     try {
+      const headers: Record<string, string> = { 'X-Requested-With': 'RajbirAdmin' };
+      if (adminToken) headers.Authorization = `Bearer ${adminToken}`;
       const res = await fetch(`/api/admin/enquiries/${id}`, {
         method: 'DELETE',
-        headers: { Authorization: `Bearer ${adminToken}` },
+        credentials: 'include',
+        headers,
       });
       if (!res.ok) {
         onError('Could not delete enquiry.');
@@ -1090,154 +1096,312 @@ interface AdminUserRow {
 
 export function ProfileRolesEditor({
   adminToken,
-  ownerEmailMasked,
+  authMode,
   user,
+  onUserUpdated,
   onError,
 }: {
   adminToken: string;
-  ownerEmailMasked: string;
+  authMode: 'env' | 'claimed';
   user: AdminUserSession;
+  onUserUpdated: (token: string, nextUser: AdminUserSession) => void;
   onError: (msg: string) => void;
 }) {
+  const [username, setUsername] = useState(user.username);
+  const [email, setEmail] = useState(user.email);
+  const [profileMsg, setProfileMsg] = useState('');
+
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwdMsg, setPwdMsg] = useState('');
+
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [newUserUsername, setNewUserUsername] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPwd, setNewUserPwd] = useState('');
   const [newUserRole, setNewUserRole] = useState<'editor' | 'super_admin'>('editor');
-  const [creating, setCreating] = useState(false);
-  const [userNotice, setUserNotice] = useState('');
+  const [userMsg, setUserMsg] = useState('');
 
   useEffect(() => {
-    if (user.role !== 'super_admin') return;
+    setUsername(user.username);
+    setEmail(user.email);
+  }, [user.username, user.email]);
+
+  const buildHeaders = (withJson = false): Record<string, string> => {
+    const h: Record<string, string> = { 'X-Requested-With': 'RajbirAdmin' };
+    if (withJson) h['Content-Type'] = 'application/json';
+    if (adminToken) h.Authorization = `Bearer ${adminToken}`;
+    return h;
+  };
+
+  useEffect(() => {
+    if (user.role !== 'super_admin' || authMode !== 'claimed') return;
     fetch('/api/admin/users', {
-      headers: { Authorization: `Bearer ${adminToken}` },
+      credentials: 'include',
+      headers: buildHeaders(false),
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { users?: AdminUserRow[] } | null) => {
         if (data?.users) setUsers(data.users);
       })
       .catch(() => {});
-  }, [adminToken, user.role]);
+  }, [adminToken, authMode, user.role]);
+
+  const handleProfileSave = async (e: FormEvent) => {
+    e.preventDefault();
+    setProfileMsg('');
+    onError('');
+    try {
+      const res = await fetch('/api/admin/profile', {
+        method: 'PUT',
+        credentials: 'include',
+        headers: buildHeaders(true),
+        body: JSON.stringify({ username: username.trim(), email: email.trim().toLowerCase() }),
+      });
+      const data = (await res.json()) as {
+        token?: string;
+        user?: AdminUserSession;
+        error?: string;
+      };
+      if (!res.ok || !data.token || !data.user) {
+        onError(data.error || 'Could not update profile.');
+        return;
+      }
+      onUserUpdated(data.token, data.user);
+      setProfileMsg('Profile updated successfully.');
+    } catch {
+      onError('Network error updating profile.');
+    }
+  };
+
+  const handlePasswordChange = async (e: FormEvent) => {
+    e.preventDefault();
+    setPwdMsg('');
+    onError('');
+    if (newPassword.length < 8) {
+      onError('New password must be at least 8 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      onError('New passwords do not match.');
+      return;
+    }
+    try {
+      const res = await fetch('/api/admin/change-password', {
+        method: 'POST',
+        credentials: 'include',
+        headers: buildHeaders(true),
+        body: JSON.stringify({ currentPassword, newPassword }),
+      });
+      const data = (await res.json()) as { ok?: boolean; token?: string; message?: string; error?: string };
+      if (!res.ok) {
+        onError(data.error || 'Could not change password.');
+        return;
+      }
+      if (data.token) {
+        onUserUpdated(data.token, user);
+      }
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      setPwdMsg(data.message || 'Password updated successfully.');
+    } catch {
+      onError('Network error changing password.');
+    }
+  };
 
   const handleCreateUser = async (e: FormEvent) => {
     e.preventDefault();
     onError('');
-    setUserNotice('');
-
-    const cleanUsername = newUserUsername.trim().toLowerCase();
-    if (cleanUsername.length < 3) {
-      onError('User ID must be at least 3 characters.');
+    setUserMsg('');
+    if (newUserPwd.length < 8) {
+      onError('Staff password must be at least 8 characters long.');
       return;
     }
-
-    setCreating(true);
     try {
       const res = await fetch('/api/admin/users', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${adminToken}`,
-        },
+        credentials: 'include',
+        headers: buildHeaders(true),
         body: JSON.stringify({
-          username: cleanUsername,
+          username: newUserUsername.trim(),
+          email: newUserEmail.trim().toLowerCase(),
+          password: newUserPwd,
           role: newUserRole,
         }),
       });
-      const data = (await res.json()) as {
-        user?: AdminUserRow;
-        message?: string;
-        error?: string;
-      };
+      const data = (await res.json()) as { user?: AdminUserRow; error?: string };
       if (!res.ok || !data.user) {
-        onError(data.error || 'Could not create User ID.');
+        onError(data.error || 'Could not create team account.');
         return;
       }
       setUsers((prev) => [...prev, data.user!]);
       setNewUserUsername('');
-      setUserNotice(
-        data.message ||
-          `User ID "${data.user.username}" added. Auto-generated login passwords will go to ${ownerEmailMasked}.`
-      );
+      setNewUserEmail('');
+      setNewUserPwd('');
+      setUserMsg(`Account created for ${data.user.email}.`);
     } catch {
-      onError('Network error creating User ID.');
-    } finally {
-      setCreating(false);
+      onError('Network error creating team account.');
     }
   };
 
   const handleDeleteUser = async (id: string) => {
     onError('');
-    const res = await fetch(`/api/admin/users/${id}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${adminToken}` },
-    });
-    const data = (await res.json()) as { ok?: boolean; error?: string };
-    if (!res.ok) {
-      onError(data.error || 'Could not remove User ID.');
-      return;
+    try {
+      const res = await fetch(`/api/admin/users/${id}`, {
+        method: 'DELETE',
+        credentials: 'include',
+        headers: buildHeaders(false),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        onError(data.error || 'Could not remove team account.');
+        return;
+      }
+      setUsers((prev) => prev.filter((u) => u.id !== id));
+    } catch {
+      onError('Network error removing team account.');
     }
-    setUsers((prev) => prev.filter((u) => u.id !== id));
   };
 
   return (
     <div className="space-y-6">
-      <div className="bg-white rounded-2xl border border-neutral-200 p-5 sm:p-6 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#DC2626]">
-              <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-              <span>Owner Email Lock Active</span>
-            </div>
-            <h3 className="font-display font-bold text-base text-[#141416]">
-              Signed-In Admin Session
-            </h3>
-            <p className="text-xs text-neutral-600">
-              Active User ID: <strong className="font-mono text-[#141416]">{user.username}</strong>{' '}
-              · Role:{' '}
-              <strong className="text-[#DC2626]">
-                {user.role === 'super_admin' ? 'Super Admin' : 'Editor'}
-              </strong>
-            </p>
+      <div className="bg-white rounded-2xl border border-neutral-200 p-5 sm:p-6 space-y-5">
+        <div className="space-y-1">
+          <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#DC2626]">
+            <ShieldCheck className="w-4 h-4" aria-hidden="true" />
+            <span>Secure Account Settings</span>
           </div>
+          <h3 className="font-display font-bold text-base text-[#141416]">
+            Signed-In Admin Account
+          </h3>
+          <p className="text-xs text-neutral-600">
+            Email: <strong className="font-mono text-[#141416]">{user.email}</strong> · Role:{' '}
+            <strong className="text-[#DC2626]">
+              {user.role === 'super_admin' ? 'Super Admin' : 'Editor'}
+            </strong>
+          </p>
         </div>
 
-        <div className="rounded-xl bg-[#FAF9F6] border border-neutral-200 p-4 flex items-start gap-3 text-xs text-neutral-700 leading-relaxed">
-          <Mail className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" aria-hidden="true" />
-          <div>
-            <p className="font-semibold text-[#141416]">
-              Authorized Security Email: <span className="font-mono">{ownerEmailMasked}</span>
-            </p>
-            <p className="mt-1">
-              Static passwords and open self-registration are disabled. Every time someone enters an
-              approved User ID or your owner email to open the Admin Panel, a fresh single-use
-              password is automatically generated and emailed strictly to this address.
+        {authMode === 'env' ? (
+          <div className="rounded-xl bg-[#FAF9F6] border border-neutral-200 p-4 flex items-start gap-3 text-xs text-neutral-700 leading-relaxed">
+            <Mail className="w-4 h-4 text-[#DC2626] shrink-0 mt-0.5" aria-hidden="true" />
+            <p>
+              Login credentials are currently managed by the{' '}
+              <code className="font-mono bg-neutral-200/70 px-1 rounded">ADMIN_EMAIL</code> and{' '}
+              <code className="font-mono bg-neutral-200/70 px-1 rounded">ADMIN_PASSWORD</code>{' '}
+              environment secrets. Update them in the AI Studio Secrets panel to change them.
             </p>
           </div>
-        </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <form onSubmit={handleProfileSave} className="space-y-3">
+              <p className="text-xs font-bold text-neutral-800">Profile Details</p>
+              <input
+                type="text"
+                required
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="Display Name"
+                className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm"
+              />
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="Admin Email Address"
+                className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm"
+              />
+              {profileMsg && <p className="text-xs text-emerald-700 font-semibold">{profileMsg}</p>}
+              <button
+                type="submit"
+                className="px-4 py-2.5 rounded-xl bg-[#141416] text-white text-xs font-semibold cursor-pointer"
+              >
+                Update Profile
+              </button>
+            </form>
+
+            <form onSubmit={handlePasswordChange} className="space-y-3">
+              <p className="text-xs font-bold text-neutral-800">Change Password</p>
+              <input
+                type="password"
+                required
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                placeholder="Current password"
+                className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm"
+              />
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                placeholder="New password (8+ characters)"
+                className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm"
+              />
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Confirm new password"
+                className="w-full px-3 py-2.5 rounded-xl border border-neutral-300 text-sm"
+              />
+              {pwdMsg && <p className="text-xs text-emerald-700 font-semibold">{pwdMsg}</p>}
+              <button
+                type="submit"
+                className="px-4 py-2.5 rounded-xl bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer"
+              >
+                Change Password
+              </button>
+            </form>
+          </div>
+        )}
       </div>
 
-      {user.role === 'super_admin' && (
+      {user.role === 'super_admin' && authMode === 'claimed' && (
         <div className="bg-white rounded-2xl border border-neutral-200 p-5 sm:p-6 space-y-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
               <UserPlus className="w-4 h-4 text-[#DC2626]" />
               <h3 className="font-display font-bold text-base text-[#141416]">
-                Approved Admin User IDs
+                Role-Based Access &amp; Staff Accounts
               </h3>
             </div>
             <p className="text-xs text-neutral-500">
-              Create a new User ID without setting a manual password — each User ID auto-generates
-              and emails its access password strictly to <span className="font-mono">{ownerEmailMasked}</span>.
+              Add authorized team members with their own email and encrypted password.
             </p>
           </div>
 
-          <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-4 gap-2.5">
+          <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-5 gap-2.5">
             <input
               type="text"
               required
-              minLength={3}
               value={newUserUsername}
               onChange={(e) => setNewUserUsername(e.target.value)}
-              placeholder="New User ID (e.g. manager1)"
-              className="sm:col-span-2 px-3 py-2.5 rounded-lg border border-neutral-300 text-xs"
+              placeholder="Name"
+              className="px-3 py-2.5 rounded-lg border border-neutral-300 text-xs"
+            />
+            <input
+              type="email"
+              required
+              value={newUserEmail}
+              onChange={(e) => setNewUserEmail(e.target.value)}
+              placeholder="Email address"
+              className="px-3 py-2.5 rounded-lg border border-neutral-300 text-xs"
+            />
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={newUserPwd}
+              onChange={(e) => setNewUserPwd(e.target.value)}
+              placeholder="Password (8+ chars)"
+              className="px-3 py-2.5 rounded-lg border border-neutral-300 text-xs"
             />
             <select
               value={newUserRole}
@@ -1249,18 +1413,13 @@ export function ProfileRolesEditor({
             </select>
             <button
               type="submit"
-              disabled={creating}
-              className="px-4 py-2.5 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] disabled:opacity-60 text-white text-xs font-semibold cursor-pointer"
+              className="px-3 py-2.5 rounded-lg bg-[#DC2626] hover:bg-[#B91C1C] text-white text-xs font-semibold cursor-pointer"
             >
-              {creating ? 'Creating...' : 'Create User ID'}
+              Add User
             </button>
           </form>
 
-          {userNotice && (
-            <p className="text-xs font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl p-3">
-              {userNotice}
-            </p>
-          )}
+          {userMsg && <p className="text-xs text-emerald-700 font-semibold">{userMsg}</p>}
 
           <div className="space-y-2">
             {users.map((u) => (
@@ -1269,14 +1428,14 @@ export function ProfileRolesEditor({
                 className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-[#FAF9F6] border border-neutral-200 text-xs"
               >
                 <div>
-                  <span className="font-bold font-mono text-[#141416]">{u.username}</span>{' '}
-                  <span className="text-neutral-500">→ OTP sent to {ownerEmailMasked}</span>
+                  <span className="font-bold text-[#141416]">{u.username}</span>{' '}
+                  <span className="text-neutral-500 font-mono">({u.email})</span>
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="px-2 py-0.5 rounded bg-[#0E0E10] text-[#FACC15] font-semibold">
                     {u.role === 'super_admin' ? 'Super Admin' : 'Editor'}
                   </span>
-                  {u.id !== 'owner-primary' && u.id !== user.id && (
+                  {u.id !== user.id && (
                     <button
                       type="button"
                       onClick={() => handleDeleteUser(u.id)}
